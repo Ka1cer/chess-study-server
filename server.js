@@ -40,6 +40,38 @@ function chooseAvailableColor(room, preference) {
   }
   return occupied.has(preference) ? null : preference;
 }
+function clockSnapshot(room, now = Date.now()) {
+  const clock = room.clock;
+  if (!clock?.enabled) return null;
+  let whiteMs = clock.whiteMs;
+  let blackMs = clock.blackMs;
+  if (clock.active === "white") whiteMs = Math.max(0, whiteMs - (now - clock.turnStartedAt));
+  if (clock.active === "black") blackMs = Math.max(0, blackMs - (now - clock.turnStartedAt));
+  return { whiteMs, blackMs, active: clock.active, serverNow: now };
+}
+function stopRoomClock(room) {
+  if (room.clockTimer) clearTimeout(room.clockTimer);
+  room.clockTimer = null;
+  if (room.clock) room.clock.active = null;
+}
+function finishOnTime(room, code, flaggedColor) {
+  if (!room.started) return;
+  room.started = false;
+  stopRoomClock(room);
+  const winner = flaggedColor === "white" ? "black" : "white";
+  io.to(code).emit("game:over", { result: "timeout", loser: flaggedColor, winner, clocks: clockSnapshot(room) });
+}
+function scheduleRoomTimeout(room, code) {
+  if (room.clockTimer) clearTimeout(room.clockTimer);
+  if (!room.clock?.enabled || !room.clock.active || !room.started) return;
+  const remaining = room.clock[room.clock.active === "white" ? "whiteMs" : "blackMs"];
+  room.clockTimer = setTimeout(() => {
+    const now = Date.now();
+    const actual = room.clock[room.clock.active === "white" ? "whiteMs" : "blackMs"] - (now - room.clock.turnStartedAt);
+    if (actual <= 0) finishOnTime(room, code, room.clock.active);
+    else scheduleRoomTimeout(room, code);
+  }, Math.max(1, remaining));
+}
 function removePlayer(socket) {
   const code = socket.data.roomCode;
   if (!code) return;
@@ -48,6 +80,7 @@ function removePlayer(socket) {
   if (!room) return;
   room.players.delete(socket.id);
   room.started = false;
+  stopRoomClock(room);
   room.game = new Chess();
   room.ply = 0;
   room.turn = "white";
@@ -66,8 +99,11 @@ io.on("connection", socket => {
       socket.emit("room:error", { message: "Сначала покинь текущую комнату." });
       return;
     }
+    const initialTimeMs = Math.max(30000, Math.min(1800000, Number(data?.initialTimeMs) || 60000));
+    const incrementMs = Math.max(0, Math.min(30000, Number(data?.incrementMs) || 0));
     const room = { code: generateRoomCode(), players: new Map(), started: false,
-      turn: "white", ply: 0, game: new Chess() };
+      turn: "white", ply: 0, game: new Chess(), clock: { enabled: true, initialMs: initialTimeMs,
+        incrementMs, whiteMs: initialTimeMs, blackMs: initialTimeMs, active: null, turnStartedAt: 0 }, clockTimer: null };
     const color = chooseAvailableColor(room, normalizePreference(data?.colorPreference));
     room.players.set(socket.id, { color });
     rooms.set(room.code, room);
@@ -104,7 +140,14 @@ io.on("connection", socket => {
     room.started = true;
     room.turn = "white";
     room.ply = 0;
-    io.to(code).emit("game:start", { status: "started", turn: room.turn, ply: room.ply, colors });
+    const startedAt = Date.now();
+    room.clock.whiteMs = room.clock.blackMs = room.clock.initialMs;
+    room.clock.active = "white";
+    room.clock.turnStartedAt = startedAt;
+    scheduleRoomTimeout(room, code);
+    io.to(code).emit("game:start", { status: "started", turn: room.turn, ply: room.ply, colors,
+      timeControl: { initialTimeMs: room.clock.initialMs, incrementMs: room.clock.incrementMs },
+      clocks: clockSnapshot(room, startedAt) });
   });
 
   socket.on("room:move", data => {
@@ -131,18 +174,37 @@ io.on("connection", socket => {
       socket.emit("game:move-rejected", { message: "Недопустимый шахматный ход." });
       return;
     }
+    const now = Date.now();
+    if (room.clock?.enabled) {
+      const moverColor = player.color;
+      const moverKey = moverColor === "white" ? "whiteMs" : "blackMs";
+      const elapsed = Math.max(0, now - room.clock.turnStartedAt);
+      room.clock[moverKey] = Math.max(0, room.clock[moverKey] - elapsed);
+      if (room.clock[moverKey] <= 0) {
+        finishOnTime(room, code, moverColor);
+        return;
+      }
+      room.clock[moverKey] += room.clock.incrementMs;
+    }
     room.ply += 1;
     room.turn = room.game.turn() === "w" ? "white" : "black";
+    if (room.clock?.enabled && !room.game.game_over()) {
+      room.clock.active = room.turn;
+      room.clock.turnStartedAt = now;
+      scheduleRoomTimeout(room, code);
+    } else stopRoomClock(room);
     const moveResult = {
       move: { from: move.from, to: move.to, promotion: move.promotion || "q" },
       by: player.color, turn: room.turn, ply: room.ply,
-      fen: room.game.fen(), isGameOver: room.game.game_over()
+      fen: room.game.fen(), isGameOver: room.game.game_over(),
+      clocks: clockSnapshot(room, now)
     };
     io.to(code).emit("game:move", moveResult);
     socket.emit("game:move-accepted", moveResult);
     if (room.game.game_over()) {
       room.started = false;
-      io.to(code).emit("game:over", { result: room.game.in_checkmate() ? "mate" : "draw" });
+      stopRoomClock(room);
+      io.to(code).emit("game:over", { result: room.game.in_checkmate() ? "mate" : "draw", clocks: clockSnapshot(room) });
     }
   });
 
