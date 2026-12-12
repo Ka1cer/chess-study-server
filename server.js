@@ -19,7 +19,7 @@ const rooms = new Map();
 app.get("/", (req, res) => res.json({
   status: "online",
   name: "Chess Study Server",
-  version: "1.3.1",
+  version: "1.4.0",
   rooms: rooms.size
 }));
 
