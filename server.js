@@ -20,7 +20,6 @@ const io = new Server(server, {
   }
 });
 
-// Хранилище игровых комнат
 const rooms = new Map();
 
 // Проверка сервера
@@ -28,7 +27,7 @@ app.get("/", (req, res) => {
   res.json({
     status: "online",
     name: "Chess Study Server",
-    version: "1.1.0",
+    version: "1.2.0",
     rooms: rooms.size
   });
 });
@@ -44,6 +43,32 @@ function generateRoomCode() {
   return code;
 }
 
+// Проверка предпочтения цвета
+function normalizePreference(value) {
+  return ["white", "black", "random"].includes(value)
+    ? value
+    : "random";
+}
+
+// Выбор свободного цвета
+function chooseAvailableColor(room, preference) {
+  const occupied = new Set(
+    [...room.players.values()].map(player => player.color)
+  );
+
+  if (preference === "random") {
+    const available = ["white", "black"].filter(
+      color => !occupied.has(color)
+    );
+
+    if (!available.length) return null;
+
+    return available[crypto.randomInt(available.length)];
+  }
+
+  return occupied.has(preference) ? null : preference;
+}
+
 // Удаление игрока из комнаты
 function removePlayer(socket) {
   const roomCode = socket.data.roomCode;
@@ -51,17 +76,14 @@ function removePlayer(socket) {
   if (!roomCode) return;
 
   const room = rooms.get(roomCode);
-
-  if (!room) {
-    socket.data.roomCode = null;
-    return;
-  }
-
-  room.players.delete(socket.id);
   socket.data.roomCode = null;
 
+  if (!room) return;
+
+  room.players.delete(socket.id);
+
   socket.to(roomCode).emit("room:player-left", {
-    message: "Opponent disconnected"
+    message: "Соперник отключился. Можно пригласить другого игрока."
   });
 
   if (room.players.size === 0) {
@@ -75,7 +97,7 @@ function removePlayer(socket) {
 }
 
 // Подключение игроков
-io.on("connection", (socket) => {
+io.on("connection", socket => {
   console.log("Player connected:", socket.id);
 
   socket.emit("server:ready", {
@@ -83,10 +105,10 @@ io.on("connection", (socket) => {
   });
 
   // Создание комнаты
-  socket.on("room:create", () => {
+  socket.on("room:create", data => {
     if (socket.data.roomCode) {
       socket.emit("room:error", {
-        message: "You are already in a room"
+        message: "Сначала покинь текущую комнату."
       });
       return;
     }
@@ -98,10 +120,12 @@ io.on("connection", (socket) => {
       players: new Map()
     };
 
-    room.players.set(socket.id, {
-      color: "white"
-    });
+    const color = chooseAvailableColor(
+      room,
+      normalizePreference(data?.colorPreference)
+    );
 
+    room.players.set(socket.id, { color });
     rooms.set(code, room);
 
     socket.data.roomCode = code;
@@ -109,18 +133,18 @@ io.on("connection", (socket) => {
 
     socket.emit("room:created", {
       code,
-      color: "white",
+      color,
       status: "waiting"
     });
 
-    console.log("Room created:", code);
+    console.log("Room created:", code, color);
   });
 
   // Подключение к комнате
-  socket.on("room:join", (data) => {
+  socket.on("room:join", data => {
     if (socket.data.roomCode) {
       socket.emit("room:error", {
-        message: "Leave your current room first"
+        message: "Сначала покинь текущую комнату."
       });
       return;
     }
@@ -130,37 +154,56 @@ io.on("connection", (socket) => {
 
     if (!/^\d{6}$/.test(code) || !room) {
       socket.emit("room:error", {
-        message: "Room not found"
+        message: "Комната не найдена. Проверь код."
       });
       return;
     }
 
     if (room.players.size >= 2) {
       socket.emit("room:error", {
-        message: "Room is full"
+        message: "В комнате уже два игрока."
       });
       return;
     }
 
-    room.players.set(socket.id, {
-      color: "black"
-    });
+    const color = chooseAvailableColor(
+      room,
+      normalizePreference(data?.colorPreference)
+    );
+
+    // Если выбранный цвет занят
+    if (!color) {
+      socket.emit("room:error", {
+        code: "COLOR_TAKEN",
+        message: "Этот цвет уже выбрал соперник. Выбери другой цвет или случайный."
+      });
+      return;
+    }
+
+    room.players.set(socket.id, { color });
 
     socket.data.roomCode = code;
     socket.join(code);
 
+    const colors = Object.fromEntries(
+      [...room.players.entries()].map(
+        ([id, player]) => [id, player.color]
+      )
+    );
+
     socket.emit("room:joined", {
       code,
-      color: "black",
-      status: "ready"
+      color,
+      status: "ready",
+      colors
     });
 
     socket.to(code).emit("room:player-joined", {
-      color: "black",
-      status: "ready"
+      status: "ready",
+      colors
     });
 
-    console.log("Player joined room:", code);
+    console.log("Player joined room:", code, color);
   });
 
   // Выход из комнаты
