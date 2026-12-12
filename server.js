@@ -56,6 +56,10 @@ function stopRoomClock(room) {
 }
 function finishOnTime(room, code, flaggedColor) {
   if (!room.started) return;
+  if (room.clock?.enabled && flaggedColor) {
+    const key = flaggedColor === "white" ? "whiteMs" : "blackMs";
+    room.clock[key] = 0;
+  }
   room.started = false;
   stopRoomClock(room);
   const winner = flaggedColor === "white" ? "black" : "white";
