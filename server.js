@@ -19,7 +19,7 @@ const rooms = new Map();
 app.get("/", (req, res) => res.json({
   status: "online",
   name: "Chess Study Server",
-  version: "1.3.0",
+  version: "1.3.1",
   rooms: rooms.size
 }));
 
@@ -91,12 +91,8 @@ io.on("connection", socket => {
       socket.emit("room:error", { message: "В комнате уже два игрока." });
       return;
     }
-    const color = chooseAvailableColor(room, normalizePreference(data?.colorPreference));
-    if (!color) {
-      socket.emit("room:error", { code: "COLOR_TAKEN",
-        message: "Этот цвет уже выбрал соперник. Выбери другой цвет или случайный." });
-      return;
-    }
+    const creator = room.players.values().next().value;
+    const color = creator?.color === "white" ? "black" : "white";
     room.players.set(socket.id, { color });
     socket.data.roomCode = code;
     socket.join(code);
@@ -137,11 +133,13 @@ io.on("connection", socket => {
     }
     room.ply += 1;
     room.turn = room.game.turn() === "w" ? "white" : "black";
-    io.to(code).emit("game:move", {
+    const moveResult = {
       move: { from: move.from, to: move.to, promotion: move.promotion || "q" },
       by: player.color, turn: room.turn, ply: room.ply,
       fen: room.game.fen(), isGameOver: room.game.game_over()
-    });
+    };
+    io.to(code).emit("game:move", moveResult);
+    socket.emit("game:move-accepted", moveResult);
     if (room.game.game_over()) {
       room.started = false;
       io.to(code).emit("game:over", { result: room.game.in_checkmate() ? "mate" : "draw" });
